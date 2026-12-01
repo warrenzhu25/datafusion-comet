@@ -103,9 +103,16 @@ object ContribServices extends Logging {
               "names a class that is absent, does not implement the service, or cannot be " +
               "constructed).",
             e)
-        // ServiceLoader raises NoClassDefFoundError while loading a provider whose superclass
-        // or interface is missing, the version-skewed-jar case. Contain it like a NonFatal
-        // failure so the remaining providers and every scan still work.
+        case e: NoClassDefFoundError =>
+          val missing = Option(e.getMessage).filter(_.nonEmpty).getOrElse("<unknown>")
+          logWarning(
+            s"Skipping a ${service.getSimpleName} provider that failed with " +
+              s"${e.getClass.getName} ($missing); the remaining providers are unaffected. " +
+              "The class is not visible from the classloader that loaded Comet (for example " +
+              "when a dependency is supplied via --packages or --jars while Comet is on " +
+              "extraClassPath), or the contrib jar was built against a different Comet or Spark " +
+              "version.",
+            e)
         case e: LinkageError =>
           logWarning(
             s"Skipping a ${service.getSimpleName} provider that cannot link " +

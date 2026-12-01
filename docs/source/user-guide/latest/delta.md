@@ -26,9 +26,15 @@ applied inside the scan.
 
 Support is experimental and explicitly opt-in. Two things are required:
 
-1. The `comet-contrib-delta-spark` contrib jar on the classpath, alongside
-   `delta-spark`. It is never bundled into `comet-spark`, and no release
-   publishes it yet, so build it from source with the steps in the
+1. The `comet-contrib-delta-spark` contrib jar on the same classloader as
+   `comet-spark` and `delta-spark` — for example, all three on
+   `spark.driver.extraClassPath` and `spark.executor.extraClassPath`. Putting
+   `comet-spark` and the contrib jar on `extraClassPath` while adding
+   `delta-spark` via `--packages` or `--jars` loads Delta in a child
+   classloader that Comet cannot see, causing native Delta scans to fall back
+   with `NoClassDefFoundError`. The contrib jar is never bundled into
+   `comet-spark`, and no release publishes it yet, so build it from source with
+   the steps in the
    [contrib module README](https://github.com/apache/datafusion-comet/blob/main/contrib/delta-spark/README.md#building-and-testing).
 2. `spark.comet.scan.delta.enabled=true`. The default is `false`, so
    the jar alone does nothing.

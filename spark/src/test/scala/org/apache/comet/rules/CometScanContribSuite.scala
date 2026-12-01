@@ -138,8 +138,11 @@ class CometScanContribSuite extends AnyFunSuite {
       }
       val messages = events.map(_.getMessage.getFormattedMessage)
       assert(
-        messages.exists(m => m.contains(classOf[NoClassDefFoundError].getName)),
-        s"expected a warning naming the LinkageError subtype, got: $messages")
+        messages.exists(m =>
+          m.contains(classOf[NoClassDefFoundError].getName) &&
+            m.contains("org/apache/comet/rules/MissingContribInterface") &&
+            m.contains("classloader")),
+        s"expected a warning naming the LinkageError subtype and missing class, got: $messages")
     }
   }
 
@@ -302,9 +305,36 @@ class CometScanContribSuite extends AnyFunSuite {
     assert(
       messages.count(m =>
         m.contains(classOf[VersionSkewedScanContrib].getName) &&
-          m.contains(classOf[NoSuchMethodError].getName)) == 2,
+          m.contains(classOf[NoSuchMethodError].getName) &&
+          m.contains("built against a different version")) == 2,
       "expected one warning per hook naming both the contrib class and the LinkageError " +
         s"subtype, got: $messages")
+  }
+
+  test(
+    "NoClassDefFoundError and ClassNotFoundException log a classloader warning naming the " +
+      "missing class instead of claiming a version mismatch") {
+    val missingClass = "org/apache/spark/sql/delta/DeltaParquetFileFormat"
+    Seq(
+      (new MissingClassScanContrib(missingClass), classOf[NoClassDefFoundError].getName),
+      (new ClassNotFoundScanContrib(missingClass), classOf[ClassNotFoundException].getName))
+      .foreach { case (contrib, errorName) =>
+        val contribs = Seq(contrib, new ClaimingScanContrib)
+        val events = withCapturedLogEvents(classOf[CometScanContrib].getName) {
+          assert(offerV1(contribs).contains(ContribStubs.ClaimedByV1))
+          assert(offerV2(contribs).contains(ContribStubs.ClaimedByV2))
+        }
+        val messages = events.map(_.getMessage.getFormattedMessage)
+        assert(
+          messages.count(m =>
+            m.contains(contrib.getClass.getName) &&
+              m.contains(errorName) &&
+              m.contains(missingClass) &&
+              m.contains("classloader") &&
+              m.contains("--packages") &&
+              !m.contains("built against a different version")) == 2,
+          s"expected classloader warning naming $missingClass, got: $messages")
+      }
   }
 
   test("a LinkageError with nothing behind it declines rather than failing the query") {
@@ -472,6 +502,32 @@ class VersionSkewedScanContrib extends CometScanContrib {
   override def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] =
     throw new NoSuchMethodError(
       "org.apache.comet.rules.CometScanContribSuite$InternalApi.movedMethod()V")
+}
+
+/** Simulates a split-classloader failure where a dependency class cannot be linked. */
+class MissingClassScanContrib(missingClass: String) extends CometScanContrib {
+  override def tryTransformV1(
+      plan: SparkPlan,
+      session: SparkSession,
+      scanExec: FileSourceScanExec,
+      relation: HadoopFsRelation): Option[SparkPlan] =
+    throw new NoClassDefFoundError(missingClass)
+
+  override def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] =
+    throw new NoClassDefFoundError(missingClass)
+}
+
+/** Simulates a split-classloader reflective lookup failure. */
+class ClassNotFoundScanContrib(missingClass: String) extends CometScanContrib {
+  override def tryTransformV1(
+      plan: SparkPlan,
+      session: SparkSession,
+      scanExec: FileSourceScanExec,
+      relation: HadoopFsRelation): Option[SparkPlan] =
+    throw new ClassNotFoundException(missingClass)
+
+  override def tryTransformV2(scanExec: BatchScanExec): Option[SparkPlan] =
+    throw new ClassNotFoundException(missingClass)
 }
 
 /**

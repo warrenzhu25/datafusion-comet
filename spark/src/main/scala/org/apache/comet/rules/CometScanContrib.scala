@@ -148,6 +148,16 @@ object CometScanContrib extends Logging {
     def offer(contrib: CometScanContrib): Option[SparkPlan] =
       try hook(contrib)
       catch {
+        case e @ (_: NoClassDefFoundError | _: ClassNotFoundException) =>
+          val missing = Option(e.getMessage).filter(_.nonEmpty).getOrElse("<unknown>")
+          logWarning(
+            s"Contrib scan handler ${contrib.getClass.getName} failed with " +
+              s"${e.getClass.getName} ($missing): the class is not visible from the " +
+              "classloader that loaded Comet (this commonly happens when a dependency is " +
+              "supplied via --packages or --jars while Comet is on extraClassPath); declining " +
+              "it and continuing with Comet's built-in handling",
+            e)
+          None
         case NonFatal(e) =>
           logWarning(
             s"Contrib scan handler ${contrib.getClass.getName} threw while examining a scan; " +
@@ -157,7 +167,7 @@ object CometScanContrib extends Logging {
         case e: LinkageError =>
           // A version-skewed contrib jar (compiled against a Comet internal that has since
           // moved, been renamed, or been removed) surfaces as NoSuchMethodError,
-          // NoClassDefFoundError, or a sibling LinkageError -- a classpath mismatch, not a
+          // AbstractMethodError, or a sibling LinkageError -- a classpath mismatch, not a
           // query-specific failure, and not the JVM corruption OutOfMemoryError/StackOverflowError
           // signal. Contained the same way a NonFatal decline is: logged and treated as "this
           // contrib does not claim this scan" so a stale contrib jar cannot fail a query Spark
