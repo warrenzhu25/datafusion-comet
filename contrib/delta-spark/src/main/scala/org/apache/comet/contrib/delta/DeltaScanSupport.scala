@@ -352,10 +352,19 @@ object DeltaScanSupport {
     }
 
     // Checked before multiStoreReason, which presumes every URI resolves to a single store
-    // identity -- a userinfo-bearing authority provably does not (store keying drops userinfo).
+    // identity -- a non-ABFS userinfo-bearing authority provably does not (store keying drops
+    // userinfo outside ABFS).
     val userInfoReason = userInfoBearingAuthorityReason(dataFileUris ++ dvUris)
     if (userInfoReason.isDefined) {
       return userInfoReason
+    }
+
+    // ABFS authentication is resolved for one container and account and forwarded under global
+    // keys, so every store this scan may open -- data files, deletion vectors and the table root
+    // that relative deletion vectors resolve against -- must be that one container.
+    val abfsReason = NativeConfig.abfsStoreReason(dataFileUris ++ dvUris ++ rootUris)
+    if (abfsReason.isDefined) {
+      return abfsReason
     }
 
     val multiStore = multiStoreReason(dataFileUris)
@@ -652,21 +661,25 @@ object DeltaScanSupport {
   }
 
   /**
-   * Decline reason when any of `uris` carries userinfo in its authority (e.g. the container in an
-   * abfss:// path), or `None` when none do. The native store cache, `ObjectStoreUrl`, and
-   * DataFusion registry all key on scheme/host/port only, dropping userinfo, so two authorities
-   * differing only in userinfo collide onto the same store handle.
+   * Decline reason when any non-ABFS URI in `uris` carries userinfo in its authority, or `None`
+   * when none do. Outside ABFS the native store cache, `ObjectStoreUrl`, and DataFusion registry
+   * key on scheme/host/port only, dropping userinfo, so two authorities differing only in
+   * userinfo collide onto the same store handle. ABFS is exempt: its userinfo is the container,
+   * which native keeps in the store key.
    */
   private[delta] def userInfoBearingAuthorityReason(uris: Seq[URI]): Option[String] = {
-    val offending = uris.filter(uri => uriUserInfo(uri).nonEmpty).map(redactedAuthority).distinct
+    val offending = uris
+      .filter(uri => !NativeConfig.isAbfs(uri) && uriUserInfo(uri).nonEmpty)
+      .map(redactedAuthority)
+      .distinct
     if (offending.isEmpty) {
       None
     } else {
-      Some("Native Delta scan does not support object-store paths whose authority carries " +
-        "userinfo (e.g. the container in an abfss:// path): the native object-store cache, " +
-        "ObjectStoreUrl and DataFusion registry all key on scheme, host and port only, so two " +
-        "containers on one storage account share a single store handle " +
-        s"(found: ${offending.sorted.mkString(", ")})")
+      Some(
+        "Native Delta scan does not support object-store paths whose authority carries " +
+          "userinfo outside ABFS: the native object-store cache, ObjectStoreUrl and DataFusion " +
+          "registry key on scheme, host and port only, so two authorities that differ only in " +
+          s"userinfo share a single store handle (found: ${offending.sorted.mkString(", ")})")
     }
   }
 

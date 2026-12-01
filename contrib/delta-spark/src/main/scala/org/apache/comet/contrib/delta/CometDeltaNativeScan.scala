@@ -138,8 +138,8 @@ object CometDeltaNativeScan
       NativeConfig.extractScanObjectStoreOptions(hadoopConf, dataFileUris) match {
         case Right(options) => options
         case Left(reason) =>
-          // declineReason already declines data files on more than one store; this only
-          // catches ABFS authorities that differ in case or percent-encoding alone.
+          // declineReason already declines data files on more than one store or ABFS
+          // container; this only catches an ABFS resolution native cannot use.
           withFallbackReason(scanExec, reason)
           return None
       }
@@ -169,11 +169,15 @@ object CometDeltaNativeScan
       // Already forced by declineReason on this claim; reused rather than deserialized again.
       val dvDescriptors = memo.dvDescriptors
       // Union object-store options over every authority a partition of this scan may need a
-      // store for, not just the first data file's scheme.
-      commonBuilder.putAllObjectStoreOptions(
-        mergedObjectStoreOptions(
-          hadoopConf,
-          storeUris(dvDescriptors, tableRootPath, firstFileUri)).asJava)
+      // store for, not just the first data file's scheme. Skip ABFS: declineReason requires data
+      // files, DVs and table root to share one container, whose options were already resolved by
+      // extractScanObjectStoreOptions above.
+      val extraUris =
+        storeUris(dvDescriptors, tableRootPath, firstFileUri).filterNot(NativeConfig.isAbfs)
+      if (extraUris.nonEmpty) {
+        commonBuilder.putAllObjectStoreOptions(
+          mergedObjectStoreOptions(hadoopConf, extraUris).asJava)
+      }
 
       val common = commonBuilder.build()
       // Effective session rebase read modes, resolved through ParquetOptions exactly as
@@ -235,9 +239,8 @@ object CometDeltaNativeScan
    * rather than pick one: S3 and GCS options sit under their own scheme's prefix, and
    * re-extracting the same scheme from two URIs is idempotent. Azure options are not scoped to an
    * account and overlap (WASB copies `fs.azure.*`; ABFS forwards `comet.azure.*` markers plus
-   * global `fs.azure.*` keys), but only the table root can bring an Azure authority here:
-   * `DeltaScanSupport.declineReason` declines Azure data files and deletion vectors, whose
-   * container is userinfo.
+   * global `fs.azure.*` keys), so `DeltaScanSupport.declineReason` admits ABFS only when the data
+   * files, deletion vectors and table root share one container and account.
    */
   private[delta] def mergedObjectStoreOptions(
       hadoopConf: org.apache.hadoop.conf.Configuration,

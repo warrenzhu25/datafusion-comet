@@ -427,29 +427,9 @@ object NativeConfig {
   def extractScanObjectStoreOptions(
       hadoopConf: Configuration,
       uris: Iterable[URI]): Either[String, Map[String, String]] = {
-    val iter = uris.iterator
-    if (!iter.hasNext) {
-      return Right(Map.empty)
-    }
-    val first = iter.next()
-    val firstIsAbfs = isAbfs(first)
-    while (iter.hasNext) {
-      val uri = iter.next()
-      if (isAbfs(uri) != firstIsAbfs) {
-        return Left(
-          "Native scan does not support a scan that mixes ABFS and other file systems " +
-            s"(${first.getScheme} and ${uri.getScheme})")
-      }
-      if (firstIsAbfs && uri.getRawAuthority != first.getRawAuthority) {
-        // Hadoop reads the whole user info, password too, as the container.
-        val (a, b) = (displayAuthority(first), displayAuthority(uri))
-        val stores = if (a == b) s"$a, with different user info" else s"$a and $b"
-        return Left(
-          "Native scan does not support ABFS files from more than one container or account " +
-            s"($stores)")
-      }
-    }
-    if (firstIsAbfs) {
+    val first = uris.headOption.getOrElse(return Right(Map.empty))
+    abfsStoreReason(uris).foreach(reason => return Left(reason))
+    if (isAbfs(first)) {
       val outcome = AbfsAuthResolver.resolve(hadoopConf, first)
       AbfsAuthResolver.nativeFallbackReason(first, outcome) match {
         case Some(reason) => Left(reason)
@@ -460,7 +440,37 @@ object NativeConfig {
     }
   }
 
-  private def isAbfs(uri: URI): Boolean =
+  /**
+   * Why `uris` cannot share the one ABFS resolution a native scan forwards, or `None` when they
+   * can: either none of them is ABFS, or all of them are ABFS in one container and account.
+   */
+  private[comet] def abfsStoreReason(uris: Iterable[URI]): Option[String] = {
+    val iter = uris.iterator
+    if (!iter.hasNext) {
+      return None
+    }
+    val first = iter.next()
+    val firstIsAbfs = isAbfs(first)
+    while (iter.hasNext) {
+      val uri = iter.next()
+      if (isAbfs(uri) != firstIsAbfs) {
+        return Some(
+          "Native scan does not support a scan that mixes ABFS and other file systems " +
+            s"(${first.getScheme} and ${uri.getScheme})")
+      }
+      if (firstIsAbfs && uri.getRawAuthority != first.getRawAuthority) {
+        // Hadoop reads the whole user info, password too, as the container.
+        val (a, b) = (displayAuthority(first), displayAuthority(uri))
+        val stores = if (a == b) s"$a, with different user info" else s"$a and $b"
+        return Some(
+          "Native scan does not support ABFS files from more than one container or account " +
+            s"($stores)")
+      }
+    }
+    None
+  }
+
+  private[comet] def isAbfs(uri: URI): Boolean =
     lowerScheme(uri).exists(scheme => scheme == "abfs" || scheme == "abfss")
 
   /**

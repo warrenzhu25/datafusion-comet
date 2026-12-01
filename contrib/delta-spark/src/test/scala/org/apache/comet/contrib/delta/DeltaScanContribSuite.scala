@@ -431,17 +431,13 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
     assert(reason.isDefined)
     assert(reason.get.contains("multiple object stores"))
 
-    // Same container: one authority, so multiStoreReason itself still passes this shape
-    // unchanged (this gate was never touched by the userinfo work). But every abfss:// URI here
-    // carries userinfo (the container) in its authority, so declineReason's earlier-firing
-    // userInfoBearingAuthorityReason gate now declines this input before multiStoreReason ever
-    // runs on it -- pinned directly here since multiStoreReason alone can no longer observe the
-    // difference between this shape and a truly userinfo-free single-authority scan.
+    // Same container: one authority, and the ABFS container is part of the native store key,
+    // so neither gate declines.
     val sameContainer = Seq(
       new URI("abfss://container@account.dfs.core.windows.net/a/part-0.parquet"),
       new URI("abfss://container@account.dfs.core.windows.net/b/part-1.parquet"))
     assert(DeltaScanSupport.multiStoreReason(sameContainer).isEmpty)
-    assert(DeltaScanSupport.userInfoBearingAuthorityReason(sameContainer).isDefined)
+    assert(DeltaScanSupport.userInfoBearingAuthorityReason(sameContainer).isEmpty)
   }
 
   test("multiStoreReason declines data files on more than one ABFS store or beside s3a") {
@@ -493,23 +489,54 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
         .isEmpty)
   }
 
-  test(
-    "userInfoBearingAuthorityReason declines a single userinfo-bearing abfss authority " +
-      "(the behavior change: one container alone is no longer claimable)") {
-    val reason = DeltaScanSupport.userInfoBearingAuthorityReason(
-      Seq(new URI("abfss://container@account.dfs.core.windows.net/a/part-0.parquet")))
-    assert(reason.isDefined)
-    assert(reason.get.contains("userinfo"))
+  test("userInfoBearingAuthorityReason passes ABFS paths, whose userinfo is the container") {
+    Seq("abfss", "abfs", "ABFSS").foreach { scheme =>
+      val uri = new URI(s"$scheme://container@account.dfs.core.windows.net/a/part-0.parquet")
+      assert(DeltaScanSupport.userInfoBearingAuthorityReason(Seq(uri)).isEmpty, scheme)
+    }
+  }
+
+  test("userInfoBearingAuthorityReason still declines userinfo outside ABFS") {
+    Seq(
+      "s3a://user@bucket/a/part-0.parquet",
+      "gs://user@bucket/a/part-0.parquet",
+      "wasbs://container@account.blob.core.windows.net/a/part-0.parquet").foreach { path =>
+      val reason = DeltaScanSupport.userInfoBearingAuthorityReason(
+        Seq(new URI("abfss://data@account.dfs.core.windows.net/a/part-0.parquet"), new URI(path)))
+      assert(reason.exists(_.contains("userinfo outside ABFS")), s"$path: $reason")
+      assert(!reason.get.contains("data@"), reason)
+    }
+  }
+
+  test("abfsStoreReason passes data files, deletion vectors and table root in one container") {
+    assert(
+      NativeConfig
+        .abfsStoreReason(Seq(
+          new URI("abfss://data@account.dfs.core.windows.net/t/part-0.parquet"),
+          new URI("abfss://data@account.dfs.core.windows.net/t/deletion_vector_x.bin"),
+          new URI("abfss://data@account.dfs.core.windows.net/t")))
+        .isEmpty)
   }
 
   test(
-    "userInfoBearingAuthorityReason declines two containers on one storage account " +
-      "(cross-container deletion-vector authority on a single storage account)") {
-    val reason = DeltaScanSupport.userInfoBearingAuthorityReason(
-      Seq(
-        new URI("abfss://source@account.dfs.core.windows.net/a/part-0.parquet"),
-        new URI("abfss://clone@account.dfs.core.windows.net/_delta_log/dv/deletion_vector.bin")))
-    assert(reason.isDefined)
+    "abfsStoreReason declines a deletion vector or table root in another container, " +
+      "or beside another scheme") {
+    val data = new URI("abfss://source@account.dfs.core.windows.net/a/part-0.parquet")
+    val shapes = Seq(
+      "deletion vector in another container" -> (new URI(
+        "abfss://clone@account.dfs.core.windows.net/_delta_log/dv/deletion_vector.bin") ->
+        "more than one container or account"),
+      "table root in another container" -> (new URI(
+        "abfss://clone@account.dfs.core.windows.net/clone") ->
+        "more than one container or account"),
+      "table root on another account" -> (new URI(
+        "abfss://source@other.dfs.core.windows.net/a") ->
+        "more than one container or account"),
+      "table root on s3a" -> (new URI("s3a://bucket/t") -> "mixes ABFS and other file systems"))
+    shapes.foreach { case (shape, (other, expected)) =>
+      val reason = NativeConfig.abfsStoreReason(Seq(data, other))
+      assert(reason.exists(_.contains(expected)), s"$shape: $reason")
+    }
   }
 
   test(

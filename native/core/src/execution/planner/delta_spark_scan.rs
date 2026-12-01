@@ -231,10 +231,11 @@ fn plan_delta_spark_scan(
 /// port is compared as `Option<u16>` so an explicit port never collapses into an absent one.
 /// Mirrors `DeltaScanSupport.uriAuthority`'s normalization on the JVM side, which folds scheme,
 /// userinfo, host, and port into one lowercased `getAuthority`-derived key. The JVM side also
-/// lowercases userinfo, but it declines every userinfo-bearing URI
-/// (`userInfoBearingAuthorityReason`) before `multiStoreReason` runs, so the two agree on every
-/// URI that reaches the JVM authority comparison and the JVM gate (which declines) fires before
-/// this native check (which errors) would.
+/// lowercases userinfo, but before `multiStoreReason` runs it declines every non-ABFS
+/// userinfo-bearing URI (`userInfoBearingAuthorityReason`) and every ABFS scan whose raw
+/// authorities differ (`NativeConfig.abfsStoreReason`), so the two agree on every URI that
+/// reaches the JVM authority comparison and the JVM gate (which declines) fires before this
+/// native check (which errors) would.
 type ObjectStoreAuthority = (String, String, String, Option<u16>);
 
 /// Errors unless every file in `files` shares the first file's [`ObjectStoreAuthority`]. The
