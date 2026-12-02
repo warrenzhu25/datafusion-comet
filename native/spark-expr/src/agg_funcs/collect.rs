@@ -36,6 +36,7 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature,
 };
 use datafusion_spark::function::aggregate::collect::{SparkCollectList, SparkCollectSet};
+use std::collections::VecDeque;
 use std::mem::{size_of, take as take_field};
 use std::ops::Range;
 use std::sync::Arc;
@@ -166,37 +167,43 @@ fn list_field(element_type: &DataType) -> FieldRef {
 }
 
 /// `GroupsAccumulator` for Spark's `collect_list`.
-///
-/// Input arrays are retained rather than copied per group; each one is paired with the
-/// `(group, row range)` contributions it makes. `evaluate` then rearranges those contributions
-/// into group order with a counting sort and gathers the values in a single pass, so the cost is
-/// proportional to the data rather than to the number of groups.
-#[derive(Debug)]
-struct CollectListGroupsAccumulator {
-    /// The element type as declared by the plan.
-    datatype: DataType,
-    /// Source arrays: input arrays from `update_batch`, list values arrays from `merge_batch`.
-    batches: Vec<ArrayRef>,
-    /// Contributions of each retained batch, in the order they were seen.
-    ranges: Vec<Vec<RowRange>>,
-    /// Running total of what `batches` and `ranges` hold. `size()` is called once per input
-    /// batch, so it cannot afford to walk the retained batches to work this out.
-    retained_bytes: usize,
-    num_groups: usize,
+/// Sentinel index for the end of a per-group intrusive linked list.
+const NO_NODE: u32 = u32::MAX;
+
+/// Head and tail indices into a flat node/entry table for one group.
+#[derive(Debug, Clone, Copy)]
+struct GroupList {
+    head: u32,
+    tail: u32,
 }
 
-/// A run of consecutive rows of one batch that all belong to `group`.
-#[derive(Debug, Clone, Copy, Default)]
-struct RowRange {
-    group: u32,
+impl GroupList {
+    const EMPTY: Self = Self {
+        head: NO_NODE,
+        tail: NO_NODE,
+    };
+}
+
+/// A run of consecutive rows of one batch that all belong to one group, linked into
+/// that group's [`GroupList`].
+#[derive(Debug, Clone, Copy)]
+struct RangeNode {
+    batch_idx: u32,
     start: u32,
     len: u32,
+    next: u32,
 }
 
-impl RowRange {
+impl RangeNode {
     fn end(&self) -> u32 {
         self.start + self.len
     }
+}
+
+#[derive(Debug)]
+struct RetainedBatch {
+    array: ArrayRef,
+    live_rows: usize,
 }
 
 /// Below this many rows per range, gathering with `interleave` beats slicing and concatenating.
@@ -204,93 +211,194 @@ impl RowRange {
 /// partial states back together sits at one range per group per batch, which is far longer.
 const CONCAT_MIN_RANGE_LEN: usize = 4;
 
+/// Minimum dead node / entry count before amortized compaction triggers on `EmitTo::First`.
+const COMPACT_MIN_NODES: usize = 64;
+
+/// Minimum dead arena bytes before amortized compaction triggers in `collect_set`.
+const COMPACT_MIN_ARENA_BYTES: usize = 1024;
+
+/// `GroupsAccumulator` for Spark's `collect_list`.
+///
+/// Input arrays are retained rather than copied per group, with per-group intrusive linked lists
+/// of `(batch, row range)` nodes in insertion order. `evaluate(EmitTo::First(n))` walks only the
+/// emitted groups' nodes in O(emitted) time, dropping batches whose live row count hits zero and
+/// running amortized compaction once dead rows or nodes reach half the retained state.
+#[derive(Debug)]
+struct CollectListGroupsAccumulator {
+    /// The element type as declared by the plan.
+    datatype: DataType,
+    /// Source arrays: input arrays from `update_batch`, list values arrays from `merge_batch`.
+    /// Entries become `None` as soon as all their rows have been emitted.
+    batches: Vec<Option<RetainedBatch>>,
+    /// Per-group range nodes, linked in insertion order via `RangeNode::next`.
+    nodes: Vec<RangeNode>,
+    /// Per-group heads/tails, indexed by current group id `0..groups.len()`.
+    groups: VecDeque<GroupList>,
+    /// Running total of `get_array_memory_size()` for all live (`Some`) batches.
+    retained_bytes: usize,
+    /// Total rows across all live (`Some`) batches (including emitted rows still pinned).
+    pinned_rows: usize,
+    /// Total unemitted rows across all remaining groups.
+    live_rows: usize,
+    /// Total unemitted range nodes across all remaining groups.
+    live_nodes: usize,
+}
+
 impl CollectListGroupsAccumulator {
     fn new(datatype: DataType) -> Self {
         Self {
             datatype,
             batches: Vec::new(),
-            ranges: Vec::new(),
+            nodes: Vec::new(),
+            groups: VecDeque::new(),
             retained_bytes: 0,
-            num_groups: 0,
+            pinned_rows: 0,
+            live_rows: 0,
+            live_nodes: 0,
         }
     }
 
-    /// Appends `row` of the batch being accumulated into `ranges`, extending the previous range
-    /// when the row continues it.
-    fn push_row(ranges: &mut Vec<RowRange>, group: u32, row: u32) {
-        match ranges.last_mut() {
-            Some(last) if last.group == group && last.end() == row => last.len += 1,
-            _ => ranges.push(RowRange {
-                group,
-                start: row,
-                len: 1,
-            }),
+    fn ensure_groups(&mut self, total_num_groups: usize) {
+        if total_num_groups > self.groups.len() {
+            self.groups.resize(total_num_groups, GroupList::EMPTY);
         }
     }
 
-    fn retain(&mut self, batch: ArrayRef, mut ranges: Vec<RowRange>) {
-        if ranges.is_empty() {
-            return;
+    /// Appends a range `(start..start+len)` of `batch_idx` to `group_idx`, coalescing with the
+    /// group's tail range when it continues the same batch contiguously.
+    fn push_range(&mut self, group_idx: usize, batch_idx: u32, start: u32, len: u32) {
+        let group = &mut self.groups[group_idx];
+        if group.tail != NO_NODE {
+            let last = &mut self.nodes[group.tail as usize];
+            if last.batch_idx == batch_idx && last.end() == start {
+                last.len += len;
+                return;
+            }
         }
-        // `ranges` is sized for one range per row; run coalescing can leave most of that unused,
-        // and the excess would be retained for as long as the batch is.
-        if ranges.len() * 2 <= ranges.capacity() {
-            ranges.shrink_to_fit();
+        let node_idx = self.nodes.len() as u32;
+        self.nodes.push(RangeNode {
+            batch_idx,
+            start,
+            len,
+            next: NO_NODE,
+        });
+        if group.tail == NO_NODE {
+            group.head = node_idx;
+        } else {
+            self.nodes[group.tail as usize].next = node_idx;
         }
-        self.retained_bytes +=
-            batch.get_array_memory_size() + ranges.capacity() * size_of::<RowRange>();
-        self.batches.push(batch);
-        self.ranges.push(ranges);
+        group.tail = node_idx;
+        self.live_nodes += 1;
     }
 
     fn clear(&mut self) {
         // `size()` reports capacity rather than length, so release the buffers outright.
         self.batches = Vec::new();
-        self.ranges = Vec::new();
+        self.nodes = Vec::new();
+        self.groups = VecDeque::new();
         self.retained_bytes = 0;
-        self.num_groups = 0;
+        self.pinned_rows = 0;
+        self.live_rows = 0;
+        self.live_nodes = 0;
     }
 
-    /// Drops the contributions of groups `0..emit_groups` and renumbers what is left to start at
-    /// 0. Batches that no longer contribute anything are released, and batches only partly
-    /// retained are compacted so their emitted rows stop being pinned.
-    fn compact(&mut self, emit_groups: u32) -> DFResult<()> {
-        let batches = take_field(&mut self.batches);
-        let ranges = take_field(&mut self.ranges);
-        self.retained_bytes = 0;
-        self.num_groups -= emit_groups as usize;
+    fn needs_compact(&self) -> bool {
+        self.pinned_rows >= self.live_rows.saturating_mul(2).max(COMPACT_MIN_NODES)
+            || self.nodes.len() >= self.live_nodes.saturating_mul(2).max(COMPACT_MIN_NODES)
+    }
 
-        for (batch, ranges) in batches.into_iter().zip(ranges) {
-            if ranges.iter().all(|r| r.group >= emit_groups) {
-                // Nothing was emitted from this batch, so only the group numbering changes and
-                // the batch itself can be kept as it is.
-                let mut ranges = ranges;
-                for range in &mut ranges {
-                    range.group -= emit_groups;
-                }
-                self.retain(batch, ranges);
-                continue;
-            }
-            let mut retained: Vec<RowRange> = Vec::new();
-            let mut retained_rows: Vec<u32> = Vec::new();
-            for range in ranges {
-                if range.group < emit_groups {
-                    continue;
-                }
-                retained.push(RowRange {
-                    group: range.group - emit_groups,
-                    start: retained_rows.len() as u32,
-                    len: range.len,
-                });
-                retained_rows.extend(range.start..range.end());
-            }
-            if retained.is_empty() {
-                continue;
-            }
-            // Compact the batch so the rows this emit released stop being pinned.
-            let batch = take(batch.as_ref(), &UInt32Array::from(retained_rows), None)?;
-            self.retain(batch, retained);
+    /// Reclaims dead nodes and compacts partially emitted batches so pinned memory stays bounded
+    /// while keeping repeated `EmitTo::First` calls O(N) amortized.
+    fn compact(&mut self) -> DFResult<()> {
+        enum BatchAction {
+            Drop,
+            Keep { new_idx: u32 },
+            Compact { new_idx: u32, rows: Vec<u32> },
         }
+
+        let old_batches = take_field(&mut self.batches);
+        let old_nodes = take_field(&mut self.nodes);
+        let mut new_batches: Vec<Option<RetainedBatch>> = Vec::new();
+        let mut actions: Vec<BatchAction> = Vec::with_capacity(old_batches.len());
+        let mut retained_bytes = 0usize;
+        let mut pinned_rows = 0usize;
+
+        for batch in &old_batches {
+            match batch {
+                Some(rb) if rb.live_rows == rb.array.len() && rb.live_rows > 0 => {
+                    let new_idx = new_batches.len() as u32;
+                    retained_bytes += rb.array.get_array_memory_size();
+                    pinned_rows += rb.array.len();
+                    new_batches.push(Some(RetainedBatch {
+                        array: Arc::clone(&rb.array),
+                        live_rows: rb.live_rows,
+                    }));
+                    actions.push(BatchAction::Keep { new_idx });
+                }
+                Some(rb) if rb.live_rows > 0 => {
+                    let new_idx = new_batches.len() as u32;
+                    new_batches.push(None);
+                    actions.push(BatchAction::Compact {
+                        new_idx,
+                        rows: Vec::with_capacity(rb.live_rows),
+                    });
+                }
+                _ => actions.push(BatchAction::Drop),
+            }
+        }
+
+        let mut new_nodes: Vec<RangeNode> = Vec::with_capacity(self.live_nodes);
+        for group in &mut self.groups {
+            let mut cur = group.head;
+            let mut new_head = NO_NODE;
+            let mut new_tail = NO_NODE;
+            while cur != NO_NODE {
+                let node = old_nodes[cur as usize];
+                cur = node.next;
+                let (new_batch_idx, new_start) = match &mut actions[node.batch_idx as usize] {
+                    BatchAction::Keep { new_idx } => (*new_idx, node.start),
+                    BatchAction::Compact { new_idx, rows } => {
+                        let start = rows.len() as u32;
+                        rows.extend(node.start..node.end());
+                        (*new_idx, start)
+                    }
+                    BatchAction::Drop => unreachable!("live group references dropped batch"),
+                };
+                let new_node_idx = new_nodes.len() as u32;
+                new_nodes.push(RangeNode {
+                    batch_idx: new_batch_idx,
+                    start: new_start,
+                    len: node.len,
+                    next: NO_NODE,
+                });
+                if new_tail == NO_NODE {
+                    new_head = new_node_idx;
+                } else {
+                    new_nodes[new_tail as usize].next = new_node_idx;
+                }
+                new_tail = new_node_idx;
+            }
+            group.head = new_head;
+            group.tail = new_tail;
+        }
+
+        for (old_batch, action) in old_batches.into_iter().zip(actions) {
+            if let (Some(rb), BatchAction::Compact { new_idx, rows }) = (old_batch, action) {
+                let compacted = take(rb.array.as_ref(), &UInt32Array::from(rows), None)?;
+                retained_bytes += compacted.get_array_memory_size();
+                pinned_rows += compacted.len();
+                new_batches[new_idx as usize] = Some(RetainedBatch {
+                    live_rows: compacted.len(),
+                    array: compacted,
+                });
+            }
+        }
+
+        self.batches = new_batches;
+        self.nodes = new_nodes;
+        self.retained_bytes = retained_bytes;
+        self.pinned_rows = pinned_rows;
+        self.live_nodes = self.nodes.len();
         Ok(())
     }
 }
@@ -303,11 +411,12 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
         opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> DFResult<()> {
-        self.num_groups = self.num_groups.max(total_num_groups);
+        self.ensure_groups(total_num_groups);
         let input = coerce(&values[0], &self.datatype)?;
         // Spark's collect_list drops null inputs.
         let nulls = input.logical_nulls();
-        let mut ranges = Vec::with_capacity(group_indices.len());
+        let batch_idx = self.batches.len() as u32;
+        let mut added_rows = 0usize;
         for (row_idx, &group_idx) in group_indices.iter().enumerate() {
             if let Some(filter) = opt_filter {
                 if filter.is_null(row_idx) || !filter.value(row_idx) {
@@ -317,9 +426,18 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
             if nulls.as_ref().is_some_and(|n| n.is_null(row_idx)) {
                 continue;
             }
-            Self::push_row(&mut ranges, group_idx as u32, row_idx as u32);
+            self.push_range(group_idx, batch_idx, row_idx as u32, 1);
+            added_rows += 1;
         }
-        self.retain(input, ranges);
+        if added_rows > 0 {
+            self.retained_bytes += input.get_array_memory_size();
+            self.pinned_rows += input.len();
+            self.live_rows += added_rows;
+            self.batches.push(Some(RetainedBatch {
+                array: input,
+                live_rows: added_rows,
+            }));
+        }
         Ok(())
     }
 
@@ -329,7 +447,7 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
         group_indices: &[usize],
         total_num_groups: usize,
     ) -> DFResult<()> {
-        self.num_groups = self.num_groups.max(total_num_groups);
+        self.ensure_groups(total_num_groups);
         let Some(lists) = values[0].as_list_opt::<i32>() else {
             return internal_err!(
                 "collect_list expected a List state, got {:?}",
@@ -338,97 +456,121 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
         };
         let elements = coerce(lists.values(), &self.datatype)?;
         let offsets = lists.offsets();
-        let mut ranges = Vec::with_capacity(group_indices.len());
+        let batch_idx = self.batches.len() as u32;
+        let mut added_rows = 0usize;
         for (row_idx, &group_idx) in group_indices.iter().enumerate() {
             let (start, end) = (offsets[row_idx], offsets[row_idx + 1]);
             if lists.is_null(row_idx) || end == start {
                 continue;
             }
-            ranges.push(RowRange {
-                group: group_idx as u32,
-                start: start as u32,
-                len: (end - start) as u32,
-            });
+            let len = (end - start) as u32;
+            self.push_range(group_idx, batch_idx, start as u32, len);
+            added_rows += len as usize;
         }
-        self.retain(elements, ranges);
+        if added_rows > 0 {
+            self.retained_bytes += elements.get_array_memory_size();
+            self.pinned_rows += elements.len();
+            self.live_rows += added_rows;
+            self.batches.push(Some(RetainedBatch {
+                array: elements,
+                live_rows: added_rows,
+            }));
+        }
         Ok(())
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> DFResult<ArrayRef> {
         let emit_groups = match emit_to {
-            EmitTo::All => self.num_groups,
+            EmitTo::All => self.groups.len(),
             EmitTo::First(n) => n,
         };
 
-        // Counting sort of the retained ranges into group order: count, prefix sum, scatter.
-        // Rows and ranges are counted separately: rows give the output list offsets, ranges
-        // decide how the values are gathered.
-        let mut range_counts = vec![0u32; emit_groups];
-        let mut row_counts = vec![0u32; emit_groups];
+        // Walk only the emitted groups' linked lists, which are already in group order.
+        let mut row_counts = Vec::with_capacity(emit_groups);
         let mut num_ranges = 0usize;
         let mut num_rows = 0usize;
-        for ranges in &self.ranges {
-            for range in ranges {
-                if (range.group as usize) < emit_groups {
-                    range_counts[range.group as usize] += 1;
-                    row_counts[range.group as usize] += range.len;
-                    num_ranges += 1;
-                    num_rows += range.len as usize;
-                }
+        for group in self.groups.iter().take(emit_groups) {
+            let mut group_rows = 0usize;
+            let mut cur = group.head;
+            while cur != NO_NODE {
+                let node = self.nodes[cur as usize];
+                group_rows += node.len as usize;
+                num_ranges += 1;
+                cur = node.next;
             }
+            num_rows += group_rows;
+            row_counts.push(group_rows);
         }
-        let offsets = OffsetBuffer::<i32>::from_lengths(row_counts.iter().map(|c| *c as usize));
+        if num_rows > i32::MAX as usize {
+            return Err(arrow::error::ArrowError::OffsetOverflowError(num_rows).into());
+        }
+        let offsets = OffsetBuffer::<i32>::from_lengths(row_counts);
 
         let values = if num_rows == 0 {
             new_empty_array(&self.datatype)
         } else if num_rows >= num_ranges * CONCAT_MIN_RANGE_LEN {
-            // Long runs: scatter the ranges themselves into group order, then copy each one
-            // whole. `concat` preallocates and does a single copy per run.
-            let mut cursors = prefix_sum(&range_counts);
-            let mut ordered = vec![(0u32, RowRange::default()); num_ranges];
-            for (batch_idx, ranges) in self.ranges.iter().enumerate() {
-                for range in ranges {
-                    let group = range.group as usize;
-                    if group < emit_groups {
-                        ordered[cursors[group] as usize] = (batch_idx as u32, *range);
-                        cursors[group] += 1;
-                    }
+            // Long runs: slice each range directly in group order and concatenate.
+            let mut slices: Vec<ArrayRef> = Vec::with_capacity(num_ranges);
+            for group in self.groups.iter().take(emit_groups) {
+                let mut cur = group.head;
+                while cur != NO_NODE {
+                    let node = self.nodes[cur as usize];
+                    let batch = self.batches[node.batch_idx as usize]
+                        .as_ref()
+                        .expect("live batch must exist for unemitted range");
+                    slices.push(batch.array.slice(node.start as usize, node.len as usize));
+                    cur = node.next;
                 }
             }
-            let slices: Vec<ArrayRef> = ordered
-                .iter()
-                .map(|(batch_idx, range)| {
-                    self.batches[*batch_idx as usize]
-                        .slice(range.start as usize, range.len as usize)
-                })
-                .collect();
-            let slices: Vec<&dyn Array> = slices.iter().map(|s| s.as_ref()).collect();
-            concat(&slices)?
+            let slice_refs: Vec<&dyn Array> = slices.iter().map(|s| s.as_ref()).collect();
+            concat(&slice_refs)?
         } else {
-            // Scattered rows: scatter straight into the gather indices and take them all in one
-            // `interleave` call.
-            let mut cursors = prefix_sum(&row_counts);
-            let mut indices = vec![(0usize, 0usize); num_rows];
-            for (batch_idx, ranges) in self.ranges.iter().enumerate() {
-                for range in ranges {
-                    let group = range.group as usize;
-                    if group < emit_groups {
-                        let mut cursor = cursors[group] as usize;
-                        for row in range.start..range.end() {
-                            indices[cursor] = (batch_idx, row as usize);
-                            cursor += 1;
-                        }
-                        cursors[group] = cursor as u32;
+            // Scattered rows: gather all indices in one `interleave` call.
+            let mut indices = Vec::with_capacity(num_rows);
+            for group in self.groups.iter().take(emit_groups) {
+                let mut cur = group.head;
+                while cur != NO_NODE {
+                    let node = self.nodes[cur as usize];
+                    let b = node.batch_idx as usize;
+                    for row in node.start..node.end() {
+                        indices.push((b, row as usize));
                     }
+                    cur = node.next;
                 }
             }
-            let sources: Vec<&dyn Array> = self.batches.iter().map(|b| b.as_ref()).collect();
+            let empty = new_empty_array(&self.datatype);
+            let sources: Vec<&dyn Array> = self
+                .batches
+                .iter()
+                .map(|b| b.as_ref().map_or(empty.as_ref(), |rb| rb.array.as_ref()))
+                .collect();
             interleave(&sources, &indices)?
         };
 
-        match emit_to {
-            EmitTo::All => self.clear(),
-            EmitTo::First(n) => self.compact(n as u32)?,
+        if matches!(emit_to, EmitTo::All) || emit_groups == self.groups.len() {
+            self.clear();
+        } else {
+            for group in self.groups.drain(..emit_groups) {
+                let mut cur = group.head;
+                while cur != NO_NODE {
+                    let node = self.nodes[cur as usize];
+                    let slot = &mut self.batches[node.batch_idx as usize];
+                    if let Some(rb) = slot {
+                        rb.live_rows -= node.len as usize;
+                        if rb.live_rows == 0 {
+                            self.retained_bytes -= rb.array.get_array_memory_size();
+                            self.pinned_rows -= rb.array.len();
+                            *slot = None;
+                        }
+                    }
+                    cur = node.next;
+                }
+            }
+            self.live_rows -= num_rows;
+            self.live_nodes -= num_ranges;
+            if self.needs_compact() {
+                self.compact()?;
+            }
         }
 
         // A group that collected nothing gets an empty list, not a null one, matching Spark.
@@ -454,21 +596,11 @@ impl GroupsAccumulator for CollectListGroupsAccumulator {
 
     fn size(&self) -> usize {
         self.retained_bytes
-            + self.batches.capacity() * size_of::<ArrayRef>()
-            + self.ranges.capacity() * size_of::<Vec<RowRange>>()
+            + self.batches.capacity() * size_of::<Option<RetainedBatch>>()
+            + self.nodes.capacity() * size_of::<RangeNode>()
+            + self.groups.capacity() * size_of::<GroupList>()
             + self.datatype.size()
     }
-}
-
-/// Exclusive prefix sum of `counts`, giving each group the position its first item is written to.
-fn prefix_sum(counts: &[u32]) -> Vec<u32> {
-    let mut cursors = Vec::with_capacity(counts.len());
-    let mut total = 0u32;
-    for count in counts {
-        cursors.push(total);
-        total += count;
-    }
-    cursors
 }
 
 /// A `NullBuffer` that is null wherever `filter` does not select the row, so that a filtered row
@@ -561,8 +693,17 @@ struct CollectSetGroupsAccumulator {
     /// Row-encoded bytes of every distinct `(group, value)` pair, in insertion order.
     arena: Vec<u8>,
     entries: Vec<SetEntry>,
+    /// Next entry index in the same group's linked list (parallel to `entries` so `SetEntry`
+    /// stays three words).
+    next: Vec<u32>,
+    /// Per-group heads/tails, indexed by current group id `0..groups.len()`.
+    groups: VecDeque<GroupList>,
     index: RowIndex,
-    num_groups: usize,
+    /// Logical offset added to `0..groups.len()` to form the stable `SetEntry::group` id, so
+    /// `EmitTo::First(n)` advances `group_offset` in O(1) without renumbering remaining entries.
+    group_offset: u32,
+    live_entries: usize,
+    live_arena_bytes: usize,
 }
 
 impl CollectSetGroupsAccumulator {
@@ -573,25 +714,47 @@ impl CollectSetGroupsAccumulator {
             converter,
             arena: Vec::new(),
             entries: Vec::new(),
+            next: Vec::new(),
+            groups: VecDeque::new(),
             index: RowIndex::default(),
-            num_groups: 0,
+            group_offset: 0,
+            live_entries: 0,
+            live_arena_bytes: 0,
         })
+    }
+
+    fn ensure_groups(&mut self, total_num_groups: usize) -> DFResult<()> {
+        if self.group_offset as usize + total_num_groups > u32::MAX as usize {
+            self.compact()?;
+        }
+        if total_num_groups > self.groups.len() {
+            self.groups.resize(total_num_groups, GroupList::EMPTY);
+        }
+        Ok(())
     }
 
     /// Records `(group, encoded)` unless the group already holds that value. `hash` is of
     /// `encoded` alone, so a caller that already has it (`compact`) need not recompute it.
     fn insert(&mut self, group: u32, hash: u64, encoded: &[u8]) -> DFResult<()> {
         let len = checked_entry_len(encoded.len())?;
+        if (group as usize) >= self.groups.len() {
+            self.ensure_groups(group as usize + 1)?;
+        }
+        let internal_group = self.group_offset + group;
         let Self {
             arena,
             entries,
+            next,
+            groups,
             index,
+            live_entries,
+            live_arena_bytes,
             ..
         } = self;
-        let key = key_hash(group, hash);
+        let key = key_hash(internal_group, hash);
         let Some(slot) = index.vacant_slot(key, |entry_idx| {
             let entry = &entries[entry_idx as usize];
-            entry.group == group
+            entry.group == internal_group
                 && entry.hash == hash
                 && &arena[entry_range(entry.start, entry.len)] == encoded
         }) else {
@@ -601,10 +764,20 @@ impl CollectSetGroupsAccumulator {
         entries.push(SetEntry {
             hash,
             start: arena.len() as u64,
-            group,
+            group: internal_group,
             len,
         });
+        next.push(NO_NODE);
+        let group_list = &mut groups[group as usize];
+        if group_list.tail == NO_NODE {
+            group_list.head = entry_idx;
+        } else {
+            next[group_list.tail as usize] = entry_idx;
+        }
+        group_list.tail = entry_idx;
         arena.extend_from_slice(encoded);
+        *live_entries += 1;
+        *live_arena_bytes += encoded.len();
         index.fill(slot, entry_idx);
         if index.is_full(entries.len()) {
             index.grow(entries.iter().map(|e| key_hash(e.group, e.hash)));
@@ -616,18 +789,42 @@ impl CollectSetGroupsAccumulator {
         &self.arena[entry_range(entry.start, entry.len)]
     }
 
-    /// Drops the entries of groups `0..emit_groups` and renumbers what is left to start at 0.
-    fn compact(&mut self, emit_groups: u32) -> DFResult<()> {
+    fn needs_compact(&self) -> bool {
+        self.entries.len() >= self.live_entries.saturating_mul(2).max(COMPACT_MIN_NODES)
+            || self.arena.len()
+                >= self
+                    .live_arena_bytes
+                    .saturating_mul(2)
+                    .max(COMPACT_MIN_ARENA_BYTES)
+            || self.group_offset > u32::MAX / 2
+    }
+
+    /// Rebuilds the arena, entries, and hash index from only the remaining live groups,
+    /// resetting `group_offset` to 0.
+    fn compact(&mut self) -> DFResult<()> {
         let old_entries = take_field(&mut self.entries);
+        let old_next = take_field(&mut self.next);
         let old_arena = take_field(&mut self.arena);
+        let old_groups = take_field(&mut self.groups);
+        let num_groups = old_groups.len();
+
+        self.arena = Vec::with_capacity(self.live_arena_bytes);
+        self.entries = Vec::with_capacity(self.live_entries);
+        self.next = Vec::with_capacity(self.live_entries);
+        self.groups = VecDeque::from(vec![GroupList::EMPTY; num_groups]);
         self.index = RowIndex::default();
-        self.num_groups -= emit_groups as usize;
-        for entry in old_entries {
-            if entry.group < emit_groups {
-                continue;
+        self.group_offset = 0;
+        self.live_entries = 0;
+        self.live_arena_bytes = 0;
+
+        for (new_group, group) in old_groups.into_iter().enumerate() {
+            let mut cur = group.head;
+            while cur != NO_NODE {
+                let entry = old_entries[cur as usize];
+                let bytes = &old_arena[entry_range(entry.start, entry.len)];
+                self.insert(new_group as u32, entry.hash, bytes)?;
+                cur = old_next[cur as usize];
             }
-            let bytes = &old_arena[entry_range(entry.start, entry.len)];
-            self.insert(entry.group - emit_groups, entry.hash, bytes)?;
         }
         Ok(())
     }
@@ -636,8 +833,12 @@ impl CollectSetGroupsAccumulator {
         // `size()` reports capacity rather than length, so release the buffers outright.
         self.arena = Vec::new();
         self.entries = Vec::new();
+        self.next = Vec::new();
+        self.groups = VecDeque::new();
         self.index = RowIndex::default();
-        self.num_groups = 0;
+        self.group_offset = 0;
+        self.live_entries = 0;
+        self.live_arena_bytes = 0;
     }
 }
 
@@ -649,7 +850,7 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
         opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> DFResult<()> {
-        self.num_groups = self.num_groups.max(total_num_groups);
+        self.ensure_groups(total_num_groups)?;
         let input = coerce(&values[0], &self.datatype)?;
         let rows = self.converter.convert_columns(&[Arc::clone(&input)])?;
         // Spark's collect_set drops null inputs.
@@ -675,7 +876,7 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
         group_indices: &[usize],
         total_num_groups: usize,
     ) -> DFResult<()> {
-        self.num_groups = self.num_groups.max(total_num_groups);
+        self.ensure_groups(total_num_groups)?;
         let Some(lists) = values[0].as_list_opt::<i32>() else {
             return internal_err!(
                 "collect_set expected a List state, got {:?}",
@@ -699,36 +900,33 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
 
     fn evaluate(&mut self, emit_to: EmitTo) -> DFResult<ArrayRef> {
         let emit_groups = match emit_to {
-            EmitTo::All => self.num_groups,
+            EmitTo::All => self.groups.len(),
             EmitTo::First(n) => n,
         };
 
-        // Counting sort of the entries into group order: count, prefix sum, scatter.
-        let mut counts = vec![0u32; emit_groups];
-        let mut total = 0u32;
-        for entry in &self.entries {
-            if (entry.group as usize) < emit_groups {
-                counts[entry.group as usize] += 1;
-                total += 1;
+        // Walk only the emitted groups' linked lists, which are already in group order.
+        let mut counts = Vec::with_capacity(emit_groups);
+        let mut ordered = Vec::new();
+        let mut emitted_bytes = 0usize;
+        for group in self.groups.iter().take(emit_groups) {
+            let mut count = 0usize;
+            let mut cur = group.head;
+            while cur != NO_NODE {
+                ordered.push(cur);
+                emitted_bytes += self.entries[cur as usize].len as usize;
+                count += 1;
+                cur = self.next[cur as usize];
             }
+            counts.push(count);
         }
-        if total > i32::MAX as u32 {
-            return Err(arrow::error::ArrowError::OffsetOverflowError(total as usize).into());
+        if ordered.len() > i32::MAX as usize {
+            return Err(arrow::error::ArrowError::OffsetOverflowError(ordered.len()).into());
         }
-        let offsets = OffsetBuffer::<i32>::from_lengths(counts.iter().map(|c| *c as usize));
-        let mut cursors = prefix_sum(&counts);
+        let offsets = OffsetBuffer::<i32>::from_lengths(counts);
 
-        let values = if total == 0 {
+        let values = if ordered.is_empty() {
             new_empty_array(&self.datatype)
         } else {
-            let mut ordered = vec![0u32; total as usize];
-            for (entry_idx, entry) in self.entries.iter().enumerate() {
-                let group = entry.group as usize;
-                if group < emit_groups {
-                    ordered[cursors[group] as usize] = entry_idx as u32;
-                    cursors[group] += 1;
-                }
-            }
             let parser = self.converter.parser();
             let decoded = super::convert_rows_checked(
                 &self.converter,
@@ -741,9 +939,16 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
             coerce(&decoded, &self.datatype)?
         };
 
-        match emit_to {
-            EmitTo::All => self.clear(),
-            EmitTo::First(n) => self.compact(n as u32)?,
+        if matches!(emit_to, EmitTo::All) || emit_groups == self.groups.len() {
+            self.clear();
+        } else {
+            self.groups.drain(..emit_groups);
+            self.live_entries -= ordered.len();
+            self.live_arena_bytes -= emitted_bytes;
+            self.group_offset = self.group_offset.saturating_add(emit_groups as u32);
+            if self.needs_compact() {
+                self.compact()?;
+            }
         }
 
         Ok(Arc::new(ListArray::new(
@@ -770,6 +975,8 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
     fn size(&self) -> usize {
         self.arena.capacity()
             + self.entries.capacity() * size_of::<SetEntry>()
+            + self.next.capacity() * size_of::<u32>()
+            + self.groups.capacity() * size_of::<GroupList>()
             + self.index.size()
             + self.datatype.size()
     }
@@ -1249,5 +1456,132 @@ mod tests {
                 DataType::List(list_field(&DataType::Int32))
             );
         }
+    }
+
+    #[test]
+    fn collect_list_repeated_emit_first_is_linear_and_reclaims_memory() -> DFResult<()> {
+        let num_groups = 10_000usize;
+        let chunk = 50usize;
+        let mut acc = CollectListGroupsAccumulator::new(DataType::Int32);
+        let empty_size = acc.size();
+
+        let first_vals: ArrayRef = Arc::new(Int32Array::from_iter_values(0..num_groups as i32));
+        let second_vals: ArrayRef = Arc::new(Int32Array::from_iter_values(
+            100_000..100_000 + num_groups as i32,
+        ));
+        let group_ids: Vec<usize> = (0..num_groups).collect();
+        acc.update_batch(&[first_vals], &group_ids, None, num_groups)?;
+        acc.update_batch(&[second_vals], &group_ids, None, num_groups)?;
+        let peak_size = acc.size();
+        assert!(peak_size > empty_size);
+
+        // Emit half the groups in small chunks, verifying every group's values.
+        let mut emitted_groups = 0usize;
+        while emitted_groups < num_groups / 2 {
+            let out = acc.evaluate(EmitTo::First(chunk))?;
+            let lists = int_groups(&out);
+            assert_eq!(lists.len(), chunk);
+            for (offset, list) in lists.iter().enumerate() {
+                let g = (emitted_groups + offset) as i32;
+                assert_eq!(list.as_slice(), &[Some(g), Some(g + 100_000)]);
+            }
+            emitted_groups += chunk;
+        }
+        // Amortized compaction must have reclaimed memory once half the rows were emitted.
+        assert!(acc.size() < peak_size);
+
+        // Interleave a new update targeting a remaining group (now renumbered to 0) and a new group.
+        let remaining = num_groups - emitted_groups;
+        let extra: ArrayRef = Arc::new(Int32Array::from(vec![-1, -2]));
+        acc.update_batch(&[extra], &[0, remaining], None, remaining + 1)?;
+
+        // Drain the rest in chunks.
+        let mut next_orig = emitted_groups;
+        while acc.groups.len() > chunk {
+            let out = acc.evaluate(EmitTo::First(chunk))?;
+            let lists = int_groups(&out);
+            for list in lists {
+                let g = next_orig as i32;
+                if next_orig == emitted_groups {
+                    assert_eq!(list.as_slice(), &[Some(g), Some(g + 100_000), Some(-1)]);
+                } else {
+                    assert_eq!(list.as_slice(), &[Some(g), Some(g + 100_000)]);
+                }
+                next_orig += 1;
+            }
+        }
+        let tail = acc.evaluate(EmitTo::All)?;
+        let tail_lists = int_groups(&tail);
+        assert_eq!(tail_lists.last().unwrap().as_slice(), &[Some(-2)]);
+        assert_eq!(acc.size(), empty_size);
+        Ok(())
+    }
+
+    #[test]
+    fn collect_set_repeated_emit_first_is_linear_and_deduplicates_after_emit() -> DFResult<()> {
+        let num_groups = 10_000usize;
+        let chunk = 50usize;
+        let mut acc = CollectSetGroupsAccumulator::try_new(DataType::Utf8)?;
+        let empty_size = acc.size();
+
+        let vals_a: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..num_groups).map(|g| format!("a_{g}")),
+        ));
+        let vals_b: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..num_groups).map(|g| format!("b_{g}")),
+        ));
+        let group_ids: Vec<usize> = (0..num_groups).collect();
+        acc.update_batch(&[Arc::clone(&vals_a)], &group_ids, None, num_groups)?;
+        // Duplicate of vals_a must be ignored.
+        acc.update_batch(&[vals_a], &group_ids, None, num_groups)?;
+        acc.update_batch(&[vals_b], &group_ids, None, num_groups)?;
+        let peak_size = acc.size();
+        assert!(peak_size > empty_size);
+
+        // Emit first chunk (below compaction threshold) and verify deduplication & no false
+        // collision with emitted group 0's value `"a_0"` when inserted into remaining group 0.
+        let first = acc.evaluate(EmitTo::First(chunk))?;
+        let first_lists = string_groups(&first);
+        assert_eq!(first_lists.len(), chunk);
+        assert_eq!(first_lists[0], vec!["a_0", "b_0"]);
+
+        let remaining = num_groups - chunk;
+        // Remaining group 0 is original group `chunk`: `"a_{chunk}"` is a duplicate, `"a_0"` is new.
+        let probe: ArrayRef = Arc::new(StringArray::from(vec![
+            format!("a_{chunk}"),
+            "a_0".to_string(),
+        ]));
+        acc.update_batch(&[probe], &[0, 0], None, remaining)?;
+
+        // Drain the rest in small chunks; amortized compaction should shrink memory along the way.
+        let mut emitted = chunk;
+        let mut saw_shrink = false;
+        while acc.groups.len() > chunk {
+            let out = acc.evaluate(EmitTo::First(chunk))?;
+            let lists = string_groups(&out);
+            for list in lists {
+                if emitted == chunk {
+                    assert_eq!(
+                        list,
+                        vec![
+                            format!("a_{emitted}"),
+                            format!("b_{emitted}"),
+                            "a_0".to_string()
+                        ]
+                    );
+                } else {
+                    assert_eq!(list, vec![format!("a_{emitted}"), format!("b_{emitted}")]);
+                }
+                emitted += 1;
+            }
+            if acc.size() < peak_size {
+                saw_shrink = true;
+            }
+        }
+        assert!(saw_shrink);
+        let tail = acc.evaluate(EmitTo::All)?;
+        assert_eq!(tail.len(), num_groups - emitted);
+        assert_eq!(acc.size(), empty_size);
+        Ok(())
     }
 }
