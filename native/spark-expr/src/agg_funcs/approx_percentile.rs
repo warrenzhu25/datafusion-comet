@@ -326,6 +326,22 @@ impl ApproxPercentileGroupsAccumulator {
         summaries
     }
 
+    fn state_with_limit(&mut self, emit_to: EmitTo, max_bytes: usize) -> Result<Vec<ArrayRef>> {
+        let summaries = self.take_needed(emit_to);
+        let mut total_bytes = 0usize;
+        let mut builder = BinaryBuilder::new();
+        for mut summary in summaries {
+            summary.compress(&mut self.scratch);
+            let bytes = summary.to_bytes();
+            total_bytes = total_bytes
+                .checked_add(bytes.len())
+                .ok_or(arrow::error::ArrowError::OffsetOverflowError(usize::MAX))?;
+            super::check_byte_array_len(total_bytes, max_bytes)?;
+            builder.append_value(bytes);
+        }
+        Ok(vec![Arc::new(builder.finish())])
+    }
+
     fn output_type(&self) -> DataType {
         if self.return_array {
             DataType::List(Arc::new(Field::new("item", self.input_type.clone(), false)))
@@ -412,13 +428,7 @@ impl GroupsAccumulator for ApproxPercentileGroupsAccumulator {
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        let summaries = self.take_needed(emit_to);
-        let mut builder = BinaryBuilder::new();
-        for mut summary in summaries {
-            summary.compress(&mut self.scratch);
-            builder.append_value(summary.to_bytes());
-        }
-        Ok(vec![Arc::new(builder.finish())])
+        self.state_with_limit(emit_to, super::MAX_BYTE_ARRAY_LEN)
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
@@ -643,5 +653,48 @@ mod tests {
         let result = acc.evaluate(EmitTo::All).unwrap();
         let result = result.as_any().downcast_ref::<ListArray>().unwrap();
         assert_eq!(result.value_length(0), 2);
+    }
+
+    #[test]
+    fn grouped_state_returns_offset_overflow_on_limit() {
+        use arrow::error::ArrowError;
+        use datafusion::common::DataFusionError;
+
+        let make = || {
+            let mut acc =
+                ApproxPercentileGroupsAccumulator::new(vec![0.5], 10000, DataType::Float64, false);
+            acc.update_batch(
+                &[f64_array(vec![1.0, 2.0, 3.0, 4.0])],
+                &[0, 0, 1, 1],
+                None,
+                2,
+            )
+            .unwrap();
+            acc
+        };
+
+        let state = make().state(EmitTo::All).unwrap();
+        let state_bin = state[0].as_any().downcast_ref::<BinaryArray>().unwrap();
+        let total_bytes: usize = (0..state_bin.len()).map(|i| state_bin.value(i).len()).sum();
+        assert!(total_bytes > 0);
+
+        // Exact boundary succeeds.
+        assert_eq!(
+            make().state_with_limit(EmitTo::All, total_bytes).unwrap()[0].len(),
+            2
+        );
+
+        // One byte below total returns ArrowError::OffsetOverflowError instead of panicking.
+        let err = make()
+            .state_with_limit(EmitTo::All, total_bytes - 1)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DataFusionError::ArrowError(ref inner, _)
+                    if matches!(inner.as_ref(), ArrowError::OffsetOverflowError(_))
+            ),
+            "expected ArrowError::OffsetOverflowError, got {err:?}"
+        );
     }
 }

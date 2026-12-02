@@ -30,9 +30,7 @@ use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::{cast, concat, interleave, take};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow::row::{RowConverter, SortField};
-use datafusion::common::{
-    internal_datafusion_err, internal_err, DataFusionError, Result as DFResult, ScalarValue,
-};
+use datafusion::common::{internal_err, DataFusionError, Result as DFResult, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature,
@@ -509,10 +507,10 @@ fn single_row_lists(
 ///
 /// `start` is 64-bit because the arena holds every group's bytes: a large execution-memory
 /// budget can push it past 4 GiB while every group's own result, and the combined `List<i32>`
-/// element count, stay valid, since that limit counts elements rather than encoded bytes. `len`
-/// stays 32-bit and is range-checked on insert, which keeps the struct at three machine words.
-/// Field order is chosen so the wider `start` costs nothing: `size_of::<SetEntry>()` is pinned
-/// by [`tests::set_entry_stays_three_words`].
+/// element count (plus the child array's bytes for string/binary elements), stay within `i32::MAX`
+/// when emitted in chunks. `len` stays 32-bit and is range-checked on insert, which keeps the
+/// struct at three machine words. Field order is chosen so the wider `start` costs nothing:
+/// `size_of::<SetEntry>()` is pinned by [`tests::set_entry_stays_three_words`].
 #[derive(Debug, Clone, Copy)]
 struct SetEntry {
     hash: u64,
@@ -714,6 +712,9 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
                 total += 1;
             }
         }
+        if total > i32::MAX as u32 {
+            return Err(arrow::error::ArrowError::OffsetOverflowError(total as usize).into());
+        }
         let offsets = OffsetBuffer::<i32>::from_lengths(counts.iter().map(|c| *c as usize));
         let mut cursors = prefix_sum(&counts);
 
@@ -729,15 +730,12 @@ impl GroupsAccumulator for CollectSetGroupsAccumulator {
                 }
             }
             let parser = self.converter.parser();
-            let decoded = self.converter.convert_rows(
+            let decoded = super::convert_rows_checked(
+                &self.converter,
                 ordered
                     .iter()
                     .map(|&i| parser.parse(self.entry_bytes(&self.entries[i as usize]))),
             )?;
-            let decoded = decoded
-                .into_iter()
-                .next()
-                .ok_or_else(|| internal_datafusion_err!("collect_set decoded no columns"))?;
             // `RowConverter` always decodes to the physical type, so a dictionary element type
             // has to be restored.
             coerce(&decoded, &self.datatype)?

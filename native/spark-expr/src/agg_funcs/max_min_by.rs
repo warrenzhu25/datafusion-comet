@@ -399,26 +399,20 @@ impl GroupsAccumulator for MaxMinByGroupsAccumulator {
         let value_rows = emit_to.take_needed(&mut self.best_value);
         let _ = emit_to.take_needed(&mut self.best_ordering);
         let _ = emit_to.take_needed(&mut self.has_ordering);
-        let arrays = self
-            .value_converter
-            .convert_rows(value_rows.iter().map(|r| r.row()))?;
-        Ok(Arc::clone(&arrays[0]))
+        super::convert_rows_checked(&self.value_converter, value_rows.iter().map(|r| r.row()))
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let value_rows = emit_to.take_needed(&mut self.best_value);
         let ordering_rows = emit_to.take_needed(&mut self.best_ordering);
         let _ = emit_to.take_needed(&mut self.has_ordering);
-        let value_arrays = self
-            .value_converter
-            .convert_rows(value_rows.iter().map(|r| r.row()))?;
-        let ordering_arrays = self
-            .ordering_converter
-            .convert_rows(ordering_rows.iter().map(|r| r.row()))?;
-        Ok(vec![
-            Arc::clone(&value_arrays[0]),
-            Arc::clone(&ordering_arrays[0]),
-        ])
+        let values =
+            super::convert_rows_checked(&self.value_converter, value_rows.iter().map(|r| r.row()))?;
+        let orderings = super::convert_rows_checked(
+            &self.ordering_converter,
+            ordering_rows.iter().map(|r| r.row()),
+        )?;
+        Ok(vec![values, orderings])
     }
 
     fn convert_to_state(

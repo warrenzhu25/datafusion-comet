@@ -185,14 +185,13 @@ impl StructRows {
 
     fn decode<'a>(&self, values: impl Iterator<Item = Option<&'a [u8]>>) -> Result<ArrayRef> {
         let parser = self.converter.parser();
-        let rows: Vec<_> = values
-            .map(|value| match value {
+        super::convert_rows_checked(
+            &self.converter,
+            values.map(|value| match value {
                 Some(bytes) => parser.parse(bytes),
                 None => self.null_row.row(),
-            })
-            .collect();
-        let mut columns = self.converter.convert_rows(rows)?;
-        Ok(columns.remove(0))
+            }),
+        )
     }
 
     fn size(&self) -> usize {

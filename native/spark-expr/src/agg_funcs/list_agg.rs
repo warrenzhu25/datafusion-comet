@@ -270,11 +270,27 @@ impl ListAggGroupsAccumulator {
     /// Drain the requested groups, updating the byte accounting. Both `evaluate`
     /// (`Utf8` result) and `state` (`Binary` partial buffer) start here; they
     /// differ only in the array type they build from the drained strings.
-    fn take_emitted(&mut self, emit_to: EmitTo) -> Vec<Option<String>> {
+    fn take_emitted(&mut self, emit_to: EmitTo) -> (Vec<Option<String>>, usize) {
         let emitted = emit_to.take_needed(&mut self.values);
         let emitted_bytes: usize = emitted.iter().flatten().map(|s| s.len()).sum();
         self.total_data_bytes -= emitted_bytes;
-        emitted
+        (emitted, emitted_bytes)
+    }
+
+    fn evaluate_with_limit(&mut self, emit_to: EmitTo, max_bytes: usize) -> Result<ArrayRef> {
+        let (emitted, emitted_bytes) = self.take_emitted(emit_to);
+        super::check_byte_array_len(emitted_bytes, max_bytes)?;
+        Ok(Arc::new(StringArray::from(emitted)))
+    }
+
+    fn state_with_limit(&mut self, emit_to: EmitTo, max_bytes: usize) -> Result<Vec<ArrayRef>> {
+        let (emitted, emitted_bytes) = self.take_emitted(emit_to);
+        super::check_byte_array_len(emitted_bytes, max_bytes)?;
+        let array: BinaryArray = emitted
+            .into_iter()
+            .map(|opt| opt.map(String::into_bytes))
+            .collect();
+        Ok(vec![Arc::new(array)])
     }
 }
 
@@ -303,17 +319,12 @@ impl GroupsAccumulator for ListAggGroupsAccumulator {
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         // Final result is `Utf8` (Spark `StringType`).
-        Ok(Arc::new(StringArray::from(self.take_emitted(emit_to))))
+        self.evaluate_with_limit(emit_to, super::MAX_BYTE_ARRAY_LEN)
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         // Partial buffer is `Binary` (see `SparkListAgg::state_fields`).
-        let array: BinaryArray = self
-            .take_emitted(emit_to)
-            .into_iter()
-            .map(|opt| opt.map(String::into_bytes))
-            .collect();
-        Ok(vec![Arc::new(array)])
+        self.state_with_limit(emit_to, super::MAX_BYTE_ARRAY_LEN)
     }
 
     fn merge_batch(
@@ -475,6 +486,44 @@ mod tests {
         fin.merge_batch(&[s0], &[0], 1)?;
         fin.merge_batch(&[s1], &[0], 1)?;
         assert_eq!(groups_result(&mut fin), vec![Some("a,b,c".to_string())]);
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_returns_offset_overflow_on_limit() -> Result<()> {
+        use arrow::error::ArrowError;
+        use datafusion::common::DataFusionError;
+
+        let make = || -> Result<ListAggGroupsAccumulator> {
+            let mut acc = ListAggGroupsAccumulator::new(",".to_string());
+            acc.update_batch(&[some(&["aaaa", "bbbb", "cccc"])], &[0, 1, 2], None, 3)?;
+            Ok(acc)
+        };
+
+        // Total is 12 bytes; limit 11 overflows in both evaluate and state.
+        let err = make()?.evaluate_with_limit(EmitTo::All, 11).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DataFusionError::ArrowError(ref inner, _)
+                    if matches!(inner.as_ref(), ArrowError::OffsetOverflowError(12))
+            ),
+            "expected OffsetOverflowError(12), got {err:?}"
+        );
+
+        let err = make()?.state_with_limit(EmitTo::All, 11).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DataFusionError::ArrowError(ref inner, _)
+                    if matches!(inner.as_ref(), ArrowError::OffsetOverflowError(12))
+            ),
+            "expected OffsetOverflowError(12), got {err:?}"
+        );
+
+        // Exact boundary succeeds.
+        assert_eq!(make()?.evaluate_with_limit(EmitTo::All, 12)?.len(), 3);
+        assert_eq!(make()?.state_with_limit(EmitTo::All, 12)?[0].len(), 3);
         Ok(())
     }
 }
