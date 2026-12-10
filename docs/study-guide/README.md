@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](datafusion-comet-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](datafusion-comet-study-guide-zh-CN.epub)
+
 # Apache DataFusion Comet 源码精读与原理指南
 
 > 基于 `apache/datafusion-comet`（版本 `1.3.0`，提交 `ad87148`，底层依赖 Apache Arrow `59.2.0` 与 Apache DataFusion `55.2.0`）编写的原理博客 + 核心源码导读 + 术语表。
