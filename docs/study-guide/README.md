@@ -1,3 +1,5 @@
+> **零门槛先修**：如果直接读源码较吃力，建议先读 [原理与架构设计博客系列（通俗入门版）](../blog-zh-CN/README.md) · [原理博客单页版](../blog-zh-CN/datafusion-comet-blog-full.md) · [原理博客 EPUB](../blog-zh-CN/datafusion-comet-blog-zh-CN.epub)
+
 > **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](datafusion-comet-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](datafusion-comet-study-guide-zh-CN.epub)
 
 # Apache DataFusion Comet 源码精读与原理指南
